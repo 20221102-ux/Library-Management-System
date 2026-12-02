@@ -396,13 +396,13 @@ def show_request(event=None):
     sel = req_tree.focus()
     req_choice_cb.set("")
     if not sel or not req_tree.exists(sel):
-        req_img.config(image="", text="(요청을 고르세요)")
+        req_img.config(width=44, height=14, image="", text="(요청을 고르세요)")
         req_info.set("")
         req_choice_cb["values"] = []
         return
     q = next(x for x in core.requests(connector) if x["id"] == int(sel))
     img = thumbnail(q["photo"], 320)
-    req_img.config(image=img or "", text="" if img else "(사진을 열 수 없음)")
+    req_img.config(width=0 if img else 44, height=0 if img else 14, image=img or "", text="" if img else "(사진을 열 수 없음)")
     req_img.image = img
     cands = core.active_rentals(connector, q["sid"]) if q["sid"] else []
     if not cands:
