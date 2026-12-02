@@ -205,3 +205,11 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# 대여 관리 프로그램 데이터 (개인정보·사진은 저장소에 올리지 않음)
+rental.db
+photos/
+model/
+dataset/
+inbox/
+*.csv

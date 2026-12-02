@@ -1,2 +1,9 @@
-tk
-sqlite3
+# 기본 (대여 관리만): 파이썬 표준 라이브러리 tkinter, sqlite3 만 사용 → 추가 설치 없음
+# 사진 미리보기·사진 AI
+pillow
+numpy
+# 사진 AI (CLIP) — 수업 실습 환경에 이미 설치되어 있으면 생략
+torch
+ftfy
+regex
+git+https://github.com/openai/CLIP.git

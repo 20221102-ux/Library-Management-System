@@ -1,131 +1,89 @@
-# 📚 Library Management System
-A Python-based Library Management System using Tkinter and SQLite. Allows users to add, update, delete, and manage book records with real-time status tracking, search, and availability control all through a simple GUI interface.
+# 학생회 복지물품 대여 관리 (LOOP)
 
+지능미디어공학과 학생회가 자치회비 납부자에게 빌려주는 복지물품(우산·충전기·보조배터리)을
+종이 장부 대신 관리하는 Python GUI 프로그램입니다.
+반납할 때 학생이 사진을 찍어 반납 폴더에 올리면, CLIP 으로 빌린 물품이 맞는지 확인해 자동으로 반납 처리합니다.
 
-**📘 Project Overview**
-This project is a **Library Management System** built using **Python**, **Tkinter**, and **SQLite**.  
-It provides an easy-to-use graphical interface for managing book records, including adding new books, issuing and returning books, and updating book details.  
+> 원본: [Viiddzzz/Library-Management-System](https://github.com/Viiddzzz/Library-Management-System) (도서 대출 관리, MIT 라이선스)를 fork 해 수정·확장했습니다.
 
+## 원본과 비교
 
-## 🎯 Objectives
+| 구분 | 원본 (도서 대출 관리) | 이 프로젝트 (복지물품 대여 관리) |
+| --- | --- | --- |
+| 관리 대상 | 책 한 권씩 직접 입력 | 물품 종류 + 개수 입력 → `우산-01` … 자동 생성 |
+| 대출자 | 카드 ID (아무 글자나) | 학번 8자리 + **자치회비 납부자 명단(엑셀)** 확인 |
+| 대출 상태 | Available / Issued | 대여 가능 / 대여 중 / 점검 필요 |
+| 날짜 | 없음 | 대여일, 반납예정일 자동 계산, 연체일 |
+| 연체 | 없음 | 표에 빨강(연체)·노랑(오늘·내일) 표시, 연체 학생 대여 차단 |
+| 반납 | "반납됐나요?" 예/아니오 | 반납 사진을 CLIP 으로 판정, 다르면 보류·강제 반납 |
+| 무인 반납 | 없음 | **반납 폴더**에 학생이 올린 사진을 10초마다 자동 처리 |
+| 기록 | 현재 상태만 | 대여 기록 검색, 반납 사진 보기, 엑셀(CSV) 내보내기, 변경 기록 |
+| 통계 | 없음 | 물품별·월별·요일별 대여, 연체율, 자동 반납 수 |
+| AI | 없음 | 우리 물품 사진으로 학습, 정확도·혼동 행렬·기준값 평가 |
+| 화면 | 1개 창, 고정 크기 | 탭 6개(물품 현황, 대여 기록, 반납 확인 대기, 통계, AI 학습·평가, 설정), 크기 조절 |
 
-- Manage library books efficiently
-- Store book information using SQLite
-- Issue and return books
-- Provide an easy-to-use GUI
-- Perform CRUD operations on book records
+### 원본 코드에서 고친 문제
+- 카드 ID 입력 창에서 **취소해도 '대출 중'으로 저장**되던 문제 → 취소하면 아무것도 바꾸지 않음
+- 'Update book details' 를 누를 때마다 **수정 버튼이 겹쳐 생기던** 문제 → 버튼 구조 변경
+- `clear_fields()` 의 `exec()` 사용 → 변수를 직접 지정
+- 입력값 검사 없음(빈 이름·ID 저장 가능) → 이름·학번·개수·기간 검사
+- 설치되지 않은 글꼴(Gill Sans MT 등) 고정 → 운영체제 기본 한글 글꼴
+- GUI 함수 안에서 SQL 직접 실행 → `rental_core.py` 로 분리해 테스트 가능하게
 
+### 파일
 
+| 파일 | 원본 | 내용 |
+| --- | --- | --- |
+| `library_management.py` | **수정** | GUI. 원본의 화면 구성(왼쪽 입력·오른쪽 위 버튼·오른쪽 아래 표)과 함수 이름(`display_records`, `add_record`, `view_record`, `remove_record`, `change_availability` …)을 살려 대여 관리로 변경 |
+| `rental_core.py` | 추가 | DB(SQLite)와 대여 규칙: 물품 등록, 대여·반납, 연체, 기록, 통계, 반납 확인 대기 |
+| `members.py` | 추가 | 납부자 명단 엑셀(.xlsx) 읽기 — 외부 라이브러리 없이 zipfile + XML |
+| `photo_ai.py` | 추가 | CLIP zero-shot 판정, 우리 사진으로 분류기 학습(few-shot), 정확도 평가 |
+| `inbox.py` | 추가 | 반납 폴더의 사진 자동 처리 |
+| `tests/` | 추가 | 기능 테스트 (가짜 CLIP 사용) |
 
-## ✨ Features
+## 사용 흐름
 
-- Add new books to the database  
-- Update existing book details  
-- Delete individual or all records  
-- Issue or return books dynamically  
-- Change book availability status  
-- View complete book inventory in a table  
-- SQLite database integration for data storage  
-- User-friendly Tkinter GUI with blue color theme  
+**관리자(임원) — 처음 한 번**
+1. 설정 탭: 납부자 명단 엑셀, 반납 폴더 지정
+2. 물품 현황 탭: 물품 종류·개수·영어 설명 입력 (예: `우산`, `5`, `an umbrella`)
+3. AI 학습·평가 탭: 물품 사진으로 학습
 
----
+**학생 — 빌릴 때**: 학생회실에서 이름·학번·물품을 말하면 임원이 [대여]
+(대여일은 오늘, 반납예정일은 기본 3일 뒤로 자동)
 
-## 🧠 Technologies Used
+**학생 — 반납할 때**: 반납 장소에 두고 사진을 찍어 반납 폴더에 올림 (파일 이름에 학번)
+→ 맞으면 자동 반납, 애매하면 '반납 확인 대기'에서 임원이 사진을 보고 승인
 
-| Component | Description |
-|------------|-------------|
-| **Python** | Core programming language |
-| **Tkinter** | GUI library for window design |
-| **SQLite3** | Lightweight database for storage |
-| **ttk Treeview** | For table-style book inventory display |
-
----
-
-## 🎨 Interface Color Theme
-
-| Section | Color | Description |
-|----------|--------|-------------|
-| Left Frame | yellow | Input section |
-| Right Top | yellow | Action buttons |
-| Right Bottom | DodgerBlue | Book inventory header |
-| Buttons/Header | SteelBlue | Highlighted UI elements |
-
----
-
-## 📂 Project Structure
-
-Library-Management-System/
-│
-├── library_management.py # Main program file
-
-├── library.db # Auto-created database file
-
-├── README.md # Project documentation
-
-└── requirements.txt # Dependencies (if needed)
-
-
-
-## 🛠 Installation & Setup
-
-1. Clone the repository
+## 실행
 
 ```bash
-git clone https://github.com/Viiddzzz/Library-Management-System.git
-```
-
-2. Navigate to the project
-
-```bash
-cd Library-Management-System
-```
-
-3. Run the application
-
-```bash
+pip install -r requirements.txt     # 수업 CLIP 실습 환경이면 이미 설치됨
 python library_management.py
 ```
 
+- 처음 실행하면 같은 폴더에 `rental.db`, `photos/`, `model/` 이 생깁니다.
+- CLIP 이 없어도 대여 관리는 동작합니다 (사진 판정만 '사용 불가').
+- 납부자 명단 예시: `members_sample.xlsx` (첫 줄에 `학번`, `이름` 제목)
 
-**🗄️ Database Info**
+## 사진 판정 방식
 
-The system automatically creates a SQLite database named library.db with the following table:
+1. **zero-shot (학습 없음)**: 사진과 문장 `a photo of an umbrella` 등의 CLIP 벡터 유사도를 softmax 로 확률로 바꿈.
+   설명이 같은 물품(C타입·8핀 충전기)은 한 종류로 묶어 판정.
+2. **few-shot (우리 사진 학습)**: `dataset/우산/`, `dataset/보조배터리/`, `dataset/기타/` 에 물품별 사진 20~30장.
+   CLIP 으로 사진을 벡터로 바꾸고 로지스틱 회귀 분류기를 학습. 사진의 70%로 학습, 30%로 시험.
+3. **반납 판정**: 예측 물품이 빌린 물품과 같고 확신도가 기준값(기본 0.7) 이상이면 자동 반납.
 
-Column	Type	Description
+AI 학습·평가 탭에서 두 방식의 정확도, 종류별 정확도, 혼동 행렬, 기준값별 자동 반납률·오승인율을 비교합니다.
 
-BK_NAME	TEXT	Book Name
+한계: 같은 종류의 다른 개체(우산 1번과 2번)는 구분하지 못하고, 사진만으로 물건을 실제로 반납 장소에 두었는지는 알 수 없어 정기적인 재고 점검이 필요합니다.
 
-BK_ID	TEXT (Primary Key)	Unique Book ID
+## 테스트
 
-AUTHOR_NAME	TEXT	Author’s Name
+```bash
+python -m unittest discover tests
+```
 
-BK_STATUS	TEXT	Available / Issued
-
-CARD_ID	TEXT	Issuer’s Card ID
-
-## ✅ Results
-
-- Successfully manages library records
-- Supports issue and return operations
-- Stores data permanently using SQLite
-- Easy-to-use graphical interface
-
-**🧰 Future Enhancements**
-
-Add search and filter options
-
-Generate issue-return history report
-
-Add student/member management
-
-Integrate with QR/barcode system
-
-
-
-👩‍💻 Author
-
-Vidyashree S
-
-Aspiring Data Analyst | Python Developer
-
-📧 vidyaa1103@gmail.com
+## 참고
+- 원본 저장소: https://github.com/Viiddzzz/Library-Management-System
+- OpenAI CLIP: https://github.com/openai/CLIP (수업 실습)
+- Python 문서: tkinter, sqlite3, zipfile
