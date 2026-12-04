@@ -179,3 +179,41 @@ class TestPhoto(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestColor(unittest.TestCase):
+    """평균 색이 같아 (가짜) CLIP 으로는 구분이 안 되지만, 색 분포는 다른 두 물품"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    @staticmethod
+    def checker(path, seed):          # 검정·흰색 반반 → 평균은 회색
+        import numpy as np
+        from PIL import Image
+        rng = np.random.default_rng(seed)
+        a = np.zeros((32, 32, 3), "uint8")
+        a[:, :16] = 255
+        a = np.clip(a.astype(int) + rng.integers(-10, 10, a.shape), 0, 255).astype("uint8")
+        Image.fromarray(a).save(path)
+
+    def test_color_selected_when_better(self):
+        ds = os.path.join(self.tmp, "dataset")
+        for i in range(10):
+            os.makedirs(os.path.join(ds, "검흰"), exist_ok=True)
+            os.makedirs(os.path.join(ds, "회색"), exist_ok=True)
+            self.checker(os.path.join(ds, "검흰", f"{i}.png"), i)
+            make_photo(os.path.join(ds, "회색", f"{i}.png"), (128, 128, 128), noise=5, seed=i)
+        ai = PhotoAI(FakeBackend, model_dir=os.path.join(self.tmp, "model"))
+        rep = ai.train(ds, {}, test_ratio=0.3)
+        self.assertGreater(rep["few_shot_color"]["accuracy"], rep["few_shot_clip"]["accuracy"])
+        self.assertEqual(rep["features"], "clip+color")
+        self.assertIn("CLIP + 색", report_text(rep))
+        # 저장된 분류기로 새 사진 판정 (색 정보를 붙여 판정해야 함)
+        ai2 = PhotoAI(FakeBackend, model_dir=os.path.join(self.tmp, "model"))
+        p = os.path.join(self.tmp, "new.png")
+        self.checker(p, 99)
+        self.assertEqual(ai2.predict(p, {})["ranked"][0][0], "검흰")

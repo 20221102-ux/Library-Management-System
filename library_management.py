@@ -21,8 +21,10 @@ import tkinter.messagebox as mb
 import tkinter.filedialog as fd
 
 import inbox
+import marker
 import members
 import rental_core as core
+import web_return
 from photo_ai import PhotoAI, report_text, OTHER
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -33,6 +35,7 @@ DB_PATH = os.path.join(BASE_DIR, "rental.db")
 connector = core.connect(DB_PATH)
 ai = PhotoAI(model_dir=os.path.join(BASE_DIR, "model"))
 ai_lock = threading.Lock()              # 사진 AI는 한 번에 한 작업만
+web = web_return.WebReturnServer(DB_PATH)   # 휴대폰 반납 웹페이지
 ai_state = {"status": "불러오는 중", "error": ""}
 
 try:
@@ -82,7 +85,8 @@ def thumbnail(path, size=260):
     if not (Image and path and os.path.exists(path)):
         return None
     try:
-        img = Image.open(path)
+        with Image.open(path) as im:      # 파일을 바로 닫는다
+            img = im.copy()
         img.thumbnail((size, size))
         return ImageTk.PhotoImage(img)
     except OSError:
@@ -169,6 +173,22 @@ def add_record():
         return
     clear_and_display()
     mb.showinfo("물품 추가", f"{ids[0]} ~ {ids[-1]} ({len(ids)}개)를 추가했습니다")
+
+
+def change_prompt():
+    """물품 종류의 영어 설명 바꾸기 (색을 넣으면 학습 없이 판정할 때 더 정확해짐)"""
+    try:
+        core.set_prompt(connector, item_type.get(), prompt_en.get())
+    except core.RentalError as e:
+        mb.showerror("설명 바꾸기", str(e))
+        return
+    mb.showinfo("설명 바꾸기", f"{item_type.get()} 의 설명을 '{prompt_en.get().strip()}'(으)로 바꿨습니다")
+    clear_and_display()
+
+
+def show_prompt(event=None):
+    """물품 종류를 고르면 지금 설명을 보여줌"""
+    prompt_en.set(types_dict().get(item_type.get(), ""))
 
 
 def view_record(event=None):
@@ -510,8 +530,9 @@ def display_ai():
     counts = "   ".join(f"{k} {len(v)}장" for k, v in data.items()) or "사진 없음"
     if ai.probe:
         m = ai.probe["meta"]
+        used = "CLIP + 색 정보" if m.get("features") == "clip+color" else "CLIP만"
         model = (f"학습됨 ({m['trained'].replace('T', ' ')}, 사진 {m['n_images']}장, "
-                 f"시험 정확도 {m['test_accuracy'] * 100:.1f}%) → few-shot 판정 사용")
+                 f"시험 정확도 {m['test_accuracy'] * 100:.1f}%, {used}) → few-shot 판정 사용")
     else:
         model = "학습 안 됨 → zero-shot 판정 사용 (영어 설명으로 판정)"
     ai_info.set(f"사진 AI: {ai_state['status']}{(' — ' + ai_state['error']) if ai_state['error'] else ''}\n"
@@ -616,6 +637,9 @@ SETTING_FIELDS = [
     ("inbox_dir", "반납 폴더 (학생이 사진을 올리는 곳)", "dir"),
     ("photo_dir", "반납 사진 보관 폴더", "dir"),
     ("dataset_dir", "물품 사진 학습 폴더", "dir"),
+    ("require_marker", "사진에 반납함 QR이 있어야 자동 반납", "check"),
+    ("max_photo_hours", "촬영 후 허용 시간 (시간, 0 = 확인 안 함)", "text"),
+    ("web_port", "반납 웹페이지 포트", "text"),
 ]
 
 
@@ -632,8 +656,10 @@ def save_settings():
             raise ValueError
         if not 0 < float(vals["threshold"]) <= 1:
             raise ValueError
+        if float(vals["max_photo_hours"]) < 0 or not 1024 <= int(vals["web_port"]) <= 65535:
+            raise ValueError
     except ValueError:
-        mb.showerror("설정", "대여 기간은 1~30, 기준 확신도는 0~1 사이 숫자로 입력하세요")
+        mb.showerror("설정", "대여 기간은 1~30, 기준 확신도는 0~1, 허용 시간은 0 이상,\n포트는 1024~65535 사이 숫자로 입력하세요")
         return
     core.set_settings(connector, vals)
     show_member_count()
@@ -653,6 +679,68 @@ def show_member_count():
         member_info.set(f"명단을 읽을 수 없습니다: {e}")
 
 
+def ensure_web_ready():
+    """반납 폴더와 QR 비밀값이 없으면 만들어 둔다"""
+    vals = {}
+    if not core.get_setting(connector, "inbox_dir"):
+        vals["inbox_dir"] = os.path.join(BASE_DIR, "inbox")
+    if not core.get_setting(connector, "web_token"):
+        vals["web_token"] = marker.new_token()
+    if vals:
+        core.set_settings(connector, vals)
+        load_settings()
+
+
+def toggle_web():
+    """반납 웹페이지 켜기 / 끄기"""
+    if web.running:
+        web.stop()
+        core.set_settings(connector, {"web_on": "0"})
+    else:
+        ensure_web_ready()
+        try:
+            web.start(core.get_setting(connector, "web_port"))
+        except OSError as e:
+            mb.showerror("반납 웹페이지", f"웹페이지를 켤 수 없습니다 ({e}).\n다른 포트 번호로 바꿔 보세요.")
+            return
+        core.set_settings(connector, {"web_on": "1"})
+    show_web_status()
+
+
+def web_address():
+    return marker.qr_url(f"http://{web_return.local_ip()}:{core.get_setting(connector, 'web_port')}",
+                         core.get_setting(connector, "web_token"))
+
+
+def show_web_status():
+    if web.running:
+        web_info.set(f"켜짐 — 휴대폰 접속 주소: {web_address()}\n"
+                     "같은 와이파이의 휴대폰에서 이 주소(또는 QR 포스터)로 접속합니다.")
+        web_btn.config(text="반납 웹페이지 끄기")
+    else:
+        web_info.set("꺼짐")
+        web_btn.config(text="반납 웹페이지 켜기")
+
+
+def save_poster():
+    if not marker.available():
+        mb.showerror("QR 포스터", "OpenCV가 없어 QR을 만들 수 없습니다.\ncmd에서: py -m pip install opencv-python")
+        return
+    ensure_web_ready()
+    path = fd.asksaveasfilename(defaultextension=".png", initialfile="반납함_QR.png", filetypes=[("그림", "*.png")])
+    if not path:
+        return
+    marker.save_poster(path, web_address())
+    open_file(path)
+
+
+def new_web_token():
+    if mb.askyesno("QR 다시 만들기", "새 QR을 만들면 예전에 붙인 QR 포스터는 더 이상 쓸 수 없습니다.\n계속할까요?"):
+        core.set_settings(connector, {"web_token": marker.new_token()})
+        show_web_status()
+        save_poster()
+
+
 def browse(key, kind):
     if kind == "file":
         p = fd.askopenfilename(filetypes=[("엑셀/CSV", "*.xlsx *.csv")])
@@ -666,7 +754,7 @@ def browse(key, kind):
 lf_bg = "#f5f3ee"            # Left Frame Background Color
 rtf_bg = "#f5f3ee"           # Right Top Frame Background Color
 btn_hlb_bg = "#2f5d8a"       # Background color for Head Labels and Buttons
-FONT = "Malgun Gothic" if sys.platform.startswith("win") else "Malgun Gothic"
+FONT = "Malgun Gothic" if sys.platform.startswith("win") else "Noto Sans CJK KR"
 lbl_font = (FONT, 10)
 entry_font = (FONT, 10)
 btn_font = (FONT, 10)
@@ -674,7 +762,7 @@ btn_font = (FONT, 10)
 # Initializing the main GUI window
 root = Tk()
 root.title("학생회 복지물품 대여 관리")
-root.geometry("1180x680")
+root.geometry("1180x760")
 root.minsize(1000, 600)
 
 top = Frame(root, bg=btn_hlb_bg)
@@ -725,7 +813,11 @@ item_type_cb = field(left_frame, "물품 종류 (예: 우산)", item_type,
                      ttk.Combobox(left_frame, textvariable=item_type, font=entry_font))
 field(left_frame, "개수", item_count)
 field(left_frame, "영어 설명 (사진 판정용, 예: an umbrella)", prompt_en)
-Button(left_frame, text="물품 추가", font=btn_font, bg=btn_hlb_bg, fg="white", command=add_record).pack(fill=X, padx=18, pady=(10, 4))
+pbar = Frame(left_frame, bg=lf_bg)
+pbar.pack(fill=X, padx=18, pady=(10, 4))
+Button(pbar, text="물품 추가", font=btn_font, bg=btn_hlb_bg, fg="white", command=add_record).pack(side=LEFT, fill=X, expand=True)
+Button(pbar, text="설명 바꾸기", font=btn_font, command=change_prompt).pack(side=LEFT, fill=X, expand=True, padx=(6, 0))
+item_type_cb.bind("<<ComboboxSelected>>", show_prompt)
 
 ttk.Separator(left_frame).pack(fill=X, padx=12, pady=10)
 
@@ -874,6 +966,20 @@ Label(tab_set, font=(FONT, 9), fg="gray30", justify=LEFT, text=(
     "반납 폴더: 학생이 반납 사진을 올리는 공유 폴더(OneDrive·구글 드라이브 동기화 폴더 등).\n"
     "파일 이름에 학번 8자리가 있으면 그 학생의 대여 기록과 맞춰 자동으로 반납을 처리하고,\n"
     "판정이 애매하면 '반납 확인 대기'로 보냅니다. 10초마다 확인합니다.")).pack(anchor=W, padx=16)
+ttk.Separator(tab_set).pack(fill=X, padx=16, pady=12)
+Label(tab_set, text="휴대폰 반납 웹페이지", font=(FONT, 11, "bold")).pack(anchor=W, padx=16)
+web_info = StringVar(value="꺼짐")
+Label(tab_set, textvariable=web_info, font=lbl_font, justify=LEFT).pack(anchor=W, padx=16, pady=4)
+wbar = Frame(tab_set)
+wbar.pack(anchor=W, padx=16, pady=4)
+web_btn = Button(wbar, text="반납 웹페이지 켜기", font=btn_font, bg=btn_hlb_bg, fg="white", command=toggle_web)
+web_btn.pack(side=LEFT, padx=(0, 6))
+Button(wbar, text="반납함 QR 포스터 저장", font=btn_font, command=save_poster).pack(side=LEFT, padx=6)
+Button(wbar, text="QR 다시 만들기", font=btn_font, command=new_web_token).pack(side=LEFT, padx=6)
+Label(tab_set, font=(FONT, 9), fg="gray30", justify=LEFT, text=(
+    "QR 포스터를 출력해 반납함에 붙이세요. 학생이 QR을 찍으면 반납 페이지가 열리고,\n"
+    "물건과 QR이 함께 보이게 찍은 사진만 자동 반납됩니다(반납함 앞에서 찍었다는 확인).\n"
+    "처음 켤 때 윈도우 방화벽 창이 뜨면 '허용'을 누르세요.")).pack(anchor=W, padx=16)
 
 
 def on_tab(event=None):
@@ -889,6 +995,8 @@ tabs.bind("<<NotebookTabChanged>>", on_tab)
 load_settings()
 clear_and_display()
 load_ai()
+if core.get_setting(connector, "web_on") == "1":   # 지난번에 켜 두었으면 다시 켜기
+    toggle_web()
 pump_ui()
 root.after(3000, poll_inbox)
 

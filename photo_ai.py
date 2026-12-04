@@ -18,7 +18,8 @@
 CLIP 이 설치되지 않은 컴퓨터에서도 대여 관리는 되도록, CLIP 은 필요할 때만 불러온다.
 """
 import datetime as dt
-import hashlib, json
+import hashlib
+import json
 import os
 import random
 
@@ -77,6 +78,35 @@ def softmax(z):
     return e / e.sum(axis=-1, keepdims=True)
 
 
+COLOR_WEIGHT = 0.5   # CLIP 벡터(길이 1)에 붙일 색 정보의 크기
+
+
+def color_feats(paths):
+    """사진의 색 분포 → 숫자 15개 (CLIP 숫자 옆에 붙여 학습)
+    - 색이 뚜렷한 화소(채도·밝기 충분): 색상(Hue)을 12칸으로 나눠 비율 (주황 경광봉 등)
+    - 색이 거의 없는 화소: 검정 / 회색 / 흰색 3칸 비율 (검은 우산·충전기 등)
+    사진 가장자리는 배경일 때가 많아 가운데 80%만 본다."""
+    from PIL import Image
+    out = []
+    for p in paths:
+        with Image.open(p) as im:
+            im = im.convert("RGB")
+            w, h = im.size
+            im = im.crop((w // 10, h // 10, w - w // 10, h - h // 10)).resize((64, 64))
+            hsv = np.asarray(im.convert("HSV"), dtype=float).reshape(-1, 3)
+        H, S, V = hsv[:, 0], hsv[:, 1], hsv[:, 2]
+        chroma = (S > 60) & (V > 60)
+        f = np.zeros(15)
+        f[:12] = np.histogram(H[chroma], bins=12, range=(0, 256))[0]
+        gray = ~chroma
+        f[12] = np.sum(gray & (V < 70))
+        f[13] = np.sum(gray & (V >= 70) & (V < 190))
+        f[14] = np.sum(gray & (V >= 190))
+        f = np.sqrt(f / max(f.sum(), 1))           # 비율의 제곱근: 작은 색 영역도 반영
+        out.append(f / (np.linalg.norm(f) or 1) * COLOR_WEIGHT)
+    return np.array(out)
+
+
 def train_logreg(X, y, n_classes, l2=1e-3, iters=500, lr=1.0):
     """로지스틱 회귀(소프트맥스 회귀)를 경사하강법으로 학습. X: (n, d) 정규화된 CLIP 벡터"""
     n, d = X.shape
@@ -115,6 +145,7 @@ class PhotoAI:
         return self.backend is not None
 
     def _cache_path(self):
+        # v2: 저장 이름을 사진 경로 대신 해시값으로 (윈도우 경로의 \ 와 한글 때문에 이름이 겹치던 문제 수정)
         return os.path.join(self.model_dir, "embeddings_v2.npz")
 
     def _probe_path(self):
@@ -147,8 +178,10 @@ class PhotoAI:
     # ---------- 벡터 ----------
     @staticmethod
     def _key(path):
+        """사진마다 고유한 짧은 이름: 경로·수정시각·크기의 해시 (사진을 고치면 다시 계산)"""
         st = os.stat(path)
-        return 'e' + hashlib.sha1('|'.join([os.path.abspath(path), str(int(st.st_mtime)), str(st.st_size)]).encode()).hexdigest()
+        raw = f"{os.path.abspath(path)}|{int(st.st_mtime)}|{st.st_size}"
+        return "e" + hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
     def embed(self, paths, progress=None):
         """사진 → CLIP 벡터. 한 번 계산한 사진은 저장해 두고 다시 쓴다."""
@@ -194,7 +227,12 @@ class PhotoAI:
         return names, out
 
     # ---------- few-shot ----------
-    def probe_probs(self, X):
+    def probe_features(self):
+        return self.probe["meta"].get("features", "clip") if self.probe else "clip"
+
+    def probe_probs(self, X, paths=None):
+        if self.probe_features() == "clip+color":     # 색 정보도 붙여서 학습한 분류기
+            X = np.hstack([X, color_feats(paths)])
         return self.probe["classes"], softmax(X @ self.probe["W"].T + self.probe["b"])
 
     def mode_for(self, expected=None):
@@ -207,7 +245,7 @@ class PhotoAI:
         """→ {'mode', 'ranked': [(종류, 확률) …]}"""
         X = self.embed([path])
         mode = self.mode_for(expected)
-        names, P = self.probe_probs(X) if mode == "few-shot" else self.zero_shot_probs(X, types)
+        names, P = self.probe_probs(X, [path]) if mode == "few-shot" else self.zero_shot_probs(X, types)
         ranked = sorted(zip(names, P[0].tolist()), key=lambda x: -x[1])
         return {"mode": mode, "ranked": ranked}
 
@@ -307,20 +345,33 @@ class PhotoAI:
         zs = self.evaluate(truth, zs_pred, zsP.max(1).tolist(), zs_names)
 
         # 2) few-shot: 학습 사진으로 분류기 학습 → 시험 사진으로 평가
-        W, b = train_logreg(Xtr, ytr, len(labels))
-        fsP = softmax(Xte @ W.T + b)
-        fs_pred = [labels[i] for i in fsP.argmax(1)]
-        fs = self.evaluate(truth, fs_pred, fsP.max(1).tolist(), labels)
+        #    (가) CLIP 숫자만   (나) CLIP 숫자 + 색 분포  두 가지를 비교한다
+        C_all = color_feats(all_paths)
+        Ctr = C_all[[pos[f] for f, _ in train]]
+        Cte = C_all[[pos[f] for f, _ in test]]
+
+        def fit_eval(Xa, Xb):
+            W, b = train_logreg(Xa, ytr, len(labels))
+            P = softmax(Xb @ W.T + b)
+            return self.evaluate(truth, [labels[i] for i in P.argmax(1)], P.max(1).tolist(), labels)
+
+        fs_clip = fit_eval(Xtr, Xte)
+        fs_color = fit_eval(np.hstack([Xtr, Ctr]), np.hstack([Xte, Cte]))
+        use_color = fs_color["accuracy"] > fs_clip["accuracy"]   # 더 정확할 때만 색 정보 사용
+        fs = fs_color if use_color else fs_clip
+        features = "clip+color" if use_color else "clip"
 
         # 최종 분류기는 모든 사진으로 다시 학습해 저장
         y_all = np.array([labels.index(l) for _, l in train + test])
-        W, b = train_logreg(X_all, y_all, len(labels))
+        W, b = train_logreg(np.hstack([X_all, C_all]) if use_color else X_all, y_all, len(labels))
         meta = {"trained": dt.datetime.now().isoformat(timespec="seconds"),
                 "n_images": len(all_paths), "per_class": {k: len(v) for k, v in data.items()},
-                "test_accuracy": fs["accuracy"], "zero_shot_accuracy": zs["accuracy"]}
+                "test_accuracy": fs["accuracy"], "zero_shot_accuracy": zs["accuracy"],
+                "features": features, "clip_accuracy": fs_clip["accuracy"], "color_accuracy": fs_color["accuracy"]}
         np.savez(self._probe_path(), W=W, b=b, classes=np.array(labels), meta=json.dumps(meta, ensure_ascii=False))
         self._load_probe()
-        return {"zero_shot": zs, "few_shot": fs, "n_train": len(train), "n_test": len(test),
+        return {"zero_shot": zs, "few_shot": fs, "few_shot_clip": fs_clip, "few_shot_color": fs_color,
+                "features": features, "n_train": len(train), "n_test": len(test),
                 "classes": labels, "small": small, "meta": meta,
                 "missing_prompt": [k for k in labels if k != OTHER and not types.get(k)]}
 
@@ -331,24 +382,29 @@ def report_text(rep):
     L = [f"사진 {rep['n_train'] + rep['n_test']}장 (학습 {rep['n_train']} / 시험 {rep['n_test']}), "
          f"종류: {', '.join(rep['classes'])}", ""]
     L.append(f"■ 정확도 (시험 사진 {fs['n']}장)")
-    L.append(f"  zero-shot (학습 없음)      {zs['accuracy'] * 100:5.1f}%")
-    L.append(f"  few-shot (우리 사진 학습)  {fs['accuracy'] * 100:5.1f}%")
+    fc, fk = rep["few_shot_clip"], rep["few_shot_color"]
+    used = "CLIP + 색 정보" if rep["features"] == "clip+color" else "CLIP만"
+    L.append(f"  zero-shot (학습 없음)            {zs['accuracy'] * 100:5.1f}%")
+    L.append(f"  few-shot (우리 사진, CLIP만)     {fc['accuracy'] * 100:5.1f}%")
+    L.append(f"  few-shot (우리 사진, CLIP + 색)  {fk['accuracy'] * 100:5.1f}%")
+    L.append(f"  → 저장해서 쓰는 방식: {used}")
     L.append("")
-    L.append("■ 종류별 정확도          zero-shot   few-shot")
+    L.append("■ 종류별 정확도          zero-shot    CLIP만   CLIP+색")
+
+    def cell(d, k):
+        v = d["per_class"].get(k)
+        return "-" if v is None else f"{v * 100:5.1f}%"
     for k in rep["classes"]:
-        z = zs["per_class"].get(k)
-        f = fs["per_class"].get(k)
         n = fs["per_class_n"].get(k, 0)
-        L.append(f"  {k:<14} ({n:2d}장)  {'-' if z is None else f'{z * 100:5.1f}%':>8}   "
-                 f"{'-' if f is None else f'{f * 100:5.1f}%':>8}")
+        L.append(f"  {k:<14} ({n:2d}장)  {cell(zs, k):>8}  {cell(fc, k):>8}  {cell(fk, k):>8}")
     L.append("")
-    L.append("■ 혼동 행렬 (few-shot, 행 = 실제, 열 = 예측)")
+    L.append(f"■ 혼동 행렬 (few-shot {used}, 행 = 실제, 열 = 예측)")
     labels = fs["labels"]
     L.append("  " + " " * 14 + "".join(f"[{i + 1}]".rjust(5) for i in range(len(labels))))
     for i, row in enumerate(fs["confusion"]):
         L.append(f"  [{i + 1}] {labels[i]:<10}" + "".join(str(c).rjust(5) for c in row))
     L.append("")
-    L.append("■ 기준값별 결과 (few-shot)   자동 반납   확인 대기   오승인")
+    L.append(f"■ 기준값별 결과 (few-shot {used})   자동 반납   확인 대기   오승인")
     for t in fs["thresholds"]:
         L.append(f"  기준 {t['threshold']:.1f}               {t['auto'] * 100:6.1f}%    "
                  f"{t['hold'] * 100:6.1f}%   {t['false'] * 100:5.1f}%")

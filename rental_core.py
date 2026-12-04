@@ -32,6 +32,11 @@ DEFAULT_SETTINGS = {
     "inbox_dir": "",           # 학생이 반납 사진을 올리는 폴더
     "photo_dir": "photos",     # 반납 사진 보관 폴더
     "dataset_dir": "dataset",  # 물품 사진 학습 폴더 (dataset/우산/*.jpg …)
+    "web_port": "8000",        # 반납 웹페이지 포트
+    "web_on": "0",             # 1 = 프로그램을 켤 때 반납 웹페이지도 켜기
+    "web_token": "",           # 반납함 QR 의 비밀값 (웹페이지를 처음 켤 때 만듦)
+    "require_marker": "1",     # 1 = 사진에 반납함 QR 이 있어야 자동 반납 (토큰이 있을 때만)
+    "max_photo_hours": "3",    # 촬영 후 이 시간이 지난 사진은 확인 대기 (0 = 확인 안 함)
 }
 
 SID_RE = re.compile(r"^\d{8}$")
@@ -116,6 +121,17 @@ def add_item_type(conn, name, count, prompt_en=""):
     _log(conn, "물품 추가", f"{name} {count}개 ({new_ids[0]}~{new_ids[-1]})")
     conn.commit()
     return new_ids
+
+
+def set_prompt(conn, name, prompt_en):
+    """이미 등록한 물품 종류의 영어 설명(사진 판정 문구) 바꾸기"""
+    if not conn.execute("SELECT 1 FROM item_types WHERE name=?", (name.strip(),)).fetchone():
+        raise RentalError(f"'{name}' 은(는) 등록된 물품 종류가 아닙니다")
+    if not prompt_en.strip():
+        raise RentalError("영어 설명을 입력하세요 (예: a black folded umbrella)")
+    conn.execute("UPDATE item_types SET prompt_en=? WHERE name=?", (prompt_en.strip(), name.strip()))
+    _log(conn, "설명 변경", f"{name} → {prompt_en.strip()}")
+    conn.commit()
 
 
 def item_types(conn):
