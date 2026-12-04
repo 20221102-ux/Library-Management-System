@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 
+import marker
 import rental_core as core
 from photo_ai import is_image
 
@@ -49,6 +50,23 @@ def store_photo(src, photo_dir, sid, label, now=None):
     return dst
 
 
+def place_problems(conn, path, now=None):
+    """반납함 앞에서 방금 찍은 사진인지 확인 → 문제 목록 (없으면 [])"""
+    problems = []
+    token = core.get_setting(conn, "web_token")
+    if token and core.get_setting(conn, "require_marker") == "1":
+        found = marker.find_token(path, token)
+        if found is False:
+            problems.append("사진에 반납함 QR이 없음")
+        elif found is None:
+            problems.append("반납함 QR을 확인할 수 없음(OpenCV 없음)")
+    hours = float(core.get_setting(conn, "max_photo_hours") or 0)
+    taken = marker.taken_at(path)
+    if hours > 0 and taken and (now or dt.datetime.now()) - taken > dt.timedelta(hours=hours):
+        problems.append(f"{taken:%m-%d %H:%M}에 찍은 사진 ({hours:g}시간 초과)")
+    return problems
+
+
 def process_one(conn, ai, path, today=None, now=None):
     """사진 한 장 처리 → (결과, 설명)  결과: 'auto' | 'request'"""
     photo_dir = core.get_setting(conn, "photo_dir")
@@ -75,13 +93,17 @@ def process_one(conn, ai, path, today=None, now=None):
         if best is None or score > best[0]:
             best = (score, r, v)
     _, r, v = best
-    if v["verdict"] == "match":
+    problems = place_problems(conn, path, now)
+    if v["verdict"] == "match" and not problems:
         dst = store_photo(path, photo_dir, sid, r["item_type"], now)
         core.return_rental(conn, r["id"], today, photo=dst, prob=v["prob"], method="사진 자동")
         return "auto", f"{r['item_id']} ← {r['name']}({sid}) 자동 반납 (확신도 {v['prob'] * 100:.0f}%)"
 
-    reason = (f"{r['item_type']} 을(를) 빌렸는데 사진은 '{v['pred']}'(으)로 보임"
-              if v["verdict"] == "mismatch" else f"확신도 낮음 ({v['prob'] * 100:.0f}% < 기준 {threshold * 100:.0f}%)")
+    if v["verdict"] == "mismatch":
+        problems.insert(0, f"{r['item_type']} 을(를) 빌렸는데 사진은 '{v['pred']}'(으)로 보임")
+    elif v["verdict"] == "low":
+        problems.insert(0, f"확신도 낮음 ({v['prob'] * 100:.0f}% < 기준 {threshold * 100:.0f}%)")
+    reason = ", ".join(problems)
     dst = store_photo(path, photo_dir, sid, "확인필요", now)
     core.add_request(conn, dst, sid=sid, pred=v["pred"], prob=v["prob"], rental_id=r["id"], reason=reason)
     return "request", f"{sid}: {reason} → 확인 대기"
