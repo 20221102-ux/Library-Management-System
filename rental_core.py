@@ -72,6 +72,10 @@ def connect(path="rental.db"):
             rental_id INTEGER, reason TEXT, status TEXT NOT NULL DEFAULT '대기');
         CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
         CREATE TABLE IF NOT EXISTS audit (ts TEXT, action TEXT, detail TEXT);
+        CREATE TABLE IF NOT EXISTS suggestions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, received TEXT NOT NULL,
+            category TEXT NOT NULL, body TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT '새 건의', memo TEXT DEFAULT '');
     """)
     return conn
 
@@ -345,6 +349,51 @@ def resolve_request(conn, req_id, approve, rental_id=None, today=None):
         if rid:
             conn.execute("UPDATE rentals SET status=? WHERE id=? AND status=?", (R_ACTIVE, rid, R_PENDING))
     _log(conn, "반납 확인", f"요청 {req_id} {'승인' if approve else '거절'}")
+    conn.commit()
+
+
+# ---------------- 익명 건의함 ----------------
+SUGGEST_CATEGORIES = ["필요한 물품", "물품 고장·분실", "기타 건의"]
+S_NEW, S_SEEN, S_DONE = "새 건의", "확인함", "반영함"
+
+
+def add_suggestion(conn, category, body, received=None):
+    """학생이 휴대폰으로 보낸 익명 건의 저장 (학번·이름·접속 주소는 저장하지 않음)"""
+    body = (body or "").strip()
+    if category not in SUGGEST_CATEGORIES:
+        raise RentalError("분류를 골라 주세요")
+    if len(body) < 2:
+        raise RentalError("내용을 두 글자 이상 써 주세요")
+    if len(body) > 500:
+        raise RentalError("내용은 500자까지 쓸 수 있어요")
+    cur = conn.execute("INSERT INTO suggestions (received, category, body) VALUES (?, ?, ?)",
+                       (received or dt.datetime.now().isoformat(timespec="seconds"), category, body))
+    conn.commit()
+    return cur.lastrowid
+
+
+def suggestions(conn, status=""):
+    q, args = "SELECT * FROM suggestions", ()
+    if status:
+        q += " WHERE status=?"
+        args = (status,)
+    return [dict(r) for r in conn.execute(q + " ORDER BY id DESC", args)]
+
+
+def set_suggestion(conn, sid, status=None, memo=None):
+    if not conn.execute("SELECT 1 FROM suggestions WHERE id=?", (sid,)).fetchone():
+        raise RentalError("건의가 없습니다")
+    if status:
+        conn.execute("UPDATE suggestions SET status=? WHERE id=?", (status, sid))
+    if memo is not None:
+        conn.execute("UPDATE suggestions SET memo=? WHERE id=?", (memo.strip(), sid))
+    _log(conn, "건의 처리", f"{sid}번 → {status or ''} {memo or ''}".strip())
+    conn.commit()
+
+
+def delete_suggestion(conn, sid):
+    conn.execute("DELETE FROM suggestions WHERE id=?", (sid,))
+    _log(conn, "건의 삭제", f"{sid}번")
     conn.commit()
 
 

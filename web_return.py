@@ -7,6 +7,8 @@
   GET  /?k=토큰         반납 화면 (학번 입력 + 사진 찍기)
   POST /upload          사진 저장
   GET  /result?sid=학번  내 반납 결과 (물품 이름과 상태만, 이름은 보여주지 않음)
+  GET  /suggest?k=토큰  익명 건의 쓰기 (필요한 물품, 고장·분실, 기타)
+  POST /suggest         건의 저장 (학번·이름·접속 주소는 저장하지 않음)
 
 Python 표준 라이브러리(http.server)만 쓴다.
 """
@@ -16,6 +18,7 @@ import os
 import re
 import socket
 import threading
+import time
 from email.parser import BytesParser
 from email.policy import default as email_policy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,6 +32,7 @@ IMAGE_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
 STYLE = """<meta name=viewport content="width=device-width,initial-scale=1">
 <style>body{font-family:sans-serif;max-width:480px;margin:24px auto;padding:0 16px;color:#222}
 h1{font-size:22px;color:#2f5d8a}input,button{font-size:18px;width:100%;box-sizing:border-box;padding:12px;margin:8px 0}
+select,textarea{font-size:18px;width:100%;box-sizing:border-box;padding:12px;margin:8px 0}
 button{background:#2f5d8a;color:#fff;border:0;border-radius:8px}.box{background:#f5f3ee;padding:12px;border-radius:8px}
 .ok{color:#1b7f3b}.wait{color:#b26a00}.err{color:#c62828}li{margin:6px 0}</style>"""
 
@@ -59,12 +63,30 @@ def form_page(token, msg=""):
 <input name=sid inputmode=numeric pattern="[0-9]{{8}}" maxlength=8 placeholder="학번 8자리" required>
 <input type=file name=photo accept="image/*" capture=environment required>
 <button>반납하기</button></form>
-<p><a href="/result">내 반납 결과 보기</a></p>""")
+<p><a href="/result">내 반납 결과 보기</a></p>
+<p><a href="/suggest?k={html.escape(token)}">필요한 물품이 있나요? 익명으로 건의하기</a></p>""")
+
+
+def suggest_page(token, msg="", text=""):
+    opts = "".join(f"<option>{c}</option>" for c in core.SUGGEST_CATEGORIES)
+    return page("익명 건의함", f"""
+<h1>LOOP 익명 건의함</h1>
+<div class=box>필요한 복지물품, 고장·분실된 물품, 그 밖의 건의를 남겨 주세요.<br>
+<b>이름·학번은 받지 않아요.</b> 학생회 임원만 볼 수 있어요.</div>
+{msg}
+<form method=post action=/suggest>
+<input type=hidden name=k value="{html.escape(token)}">
+<select name=category>{opts}</select>
+<textarea name=body rows=6 maxlength=500 placeholder="예: 보조배터리도 빌릴 수 있으면 좋겠어요" required>{html.escape(text)}</textarea>
+<button>보내기</button></form>""")
 
 
 class Handler(BaseHTTPRequestHandler):
     db_path = "rental.db"
     server_version = "LOOPReturn/1.0"
+    recent = {}                      # 접속 주소 → 마지막 건의 시각 (도배 막기, 메모리에만 잠깐 둠)
+    recent_lock = threading.Lock()
+    SUGGEST_GAP = 20                 # 같은 휴대폰에서 다음 건의까지 기다릴 초
 
     def log_message(self, *args):     # 콘솔에 접속 기록을 찍지 않음
         pass
@@ -89,6 +111,8 @@ class Handler(BaseHTTPRequestHandler):
         q = parse_qs(url.query)
         if url.path == "/":
             self._send(form_page(q.get("k", [""])[0]))
+        elif url.path == "/suggest":
+            self._send(suggest_page(q.get("k", [""])[0]))
         elif url.path == "/result":
             self._send(self.result_page(q.get("sid", [""])[0].strip()))
         else:
@@ -121,7 +145,37 @@ class Handler(BaseHTTPRequestHandler):
         return page("반납 결과", f"<h1>{sid[:4]}****의 반납 결과</h1>{body}"
                                  "<p>사진은 10초쯤 뒤에 처리됩니다. 새로고침해 보세요.</p>" + form)
 
+    def suggest_post(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > 20000:
+            return self._send(suggest_page("", "<p class=err>내용이 너무 깁니다</p>"), 413)
+        form = parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
+        token = form.get("k", [""])[0]
+        category, body = form.get("category", [""])[0], form.get("body", [""])[0]
+        if token != self._setting("web_token"):
+            return self._send(suggest_page(token, "<p class=err>건의함 QR을 다시 찍어 접속하세요.</p>", body), 403)
+        ip, now = self.client_address[0], time.time()
+        with self.recent_lock:
+            if now - self.recent.get(ip, 0) < self.SUGGEST_GAP:
+                return self._send(suggest_page(token, "<p class=err>잠시 뒤에 다시 보내 주세요.</p>", body), 429)
+        conn = core.connect(self.db_path)
+        try:
+            core.add_suggestion(conn, category, body)
+        except core.RentalError as e:
+            return self._send(suggest_page(token, f"<p class=err>{html.escape(str(e))}</p>", body), 400)
+        finally:
+            conn.close()
+        with self.recent_lock:
+            self.recent[ip] = now
+            for k in [k for k, t in self.recent.items() if now - t > 600]:   # 오래된 기록은 지움
+                del self.recent[k]
+        self._send(page("건의 완료", f"""<h1 class=ok>건의가 전달됐어요</h1>
+<p>소중한 의견 고마워요. 학생회에서 확인한 뒤 반영할게요.</p>
+<p><a href="/suggest?k={html.escape(token)}">하나 더 건의하기</a></p>"""))
+
     def do_POST(self):
+        if urlparse(self.path).path == "/suggest":
+            return self.suggest_post()
         if urlparse(self.path).path != "/upload":
             return self._send(page("없음", "<p>페이지가 없습니다</p>"), 404)
         length = int(self.headers.get("Content-Length") or 0)

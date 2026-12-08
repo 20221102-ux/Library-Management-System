@@ -99,6 +99,41 @@ class TestWeb(unittest.TestCase):
         self.assertEqual([k for k, _ in out], ["auto", "request"])
         self.assertIn("반납함 QR이 없음", core.requests(self.conn)[0]["reason"])
 
+    def post_suggest(self, fields):
+        import urllib.parse
+        req = urllib.request.Request(self.base + "/suggest", data=urllib.parse.urlencode(fields).encode(),
+                                     headers={"Content-Type": "application/x-www-form-urlencoded"})
+        try:
+            with urllib.request.urlopen(req) as r:
+                return r.status, r.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+
+    def test_suggestion_box(self):
+        with urllib.request.urlopen(self.base + "/?k=abcd1234") as r:
+            self.assertIn("/suggest?k=abcd1234", r.read().decode())          # 반납 화면에서 건의 링크
+        with urllib.request.urlopen(self.base + "/suggest?k=abcd1234") as r:
+            self.assertIn("익명 건의함", r.read().decode())
+        self.assertEqual(self.post_suggest({"k": "wrong", "category": "필요한 물품", "body": "보조배터리"})[0], 403)
+        self.assertEqual(self.post_suggest({"k": "abcd1234", "category": "필요한 물품", "body": "a"})[0], 400)
+        code, text = self.post_suggest({"k": "abcd1234", "category": "필요한 물품", "body": "보조배터리도 있었으면 좋겠어요"})
+        self.assertEqual(code, 200)
+        self.assertIn("건의가 전달됐어요", text)
+        self.assertEqual(self.post_suggest({"k": "abcd1234", "category": "기타 건의", "body": "연달아 보내기"})[0], 429)
+        rows = core.suggestions(self.conn)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["category"], rows[0]["status"]), ("필요한 물품", "새 건의"))
+        self.assertEqual(set(rows[0]), {"id", "received", "category", "body", "status", "memo"})   # 학번·IP 칸 없음
+        core.set_suggestion(self.conn, rows[0]["id"], core.S_DONE, "다음 학기 구매")
+        self.assertEqual(core.suggestions(self.conn, core.S_DONE)[0]["memo"], "다음 학기 구매")
+        core.delete_suggestion(self.conn, rows[0]["id"])
+        self.assertEqual(core.suggestions(self.conn), [])
+
+    def test_suggest_qr_is_not_return_proof(self):
+        poster = os.path.join(self.tmp, "s.png")
+        marker.save_poster(poster, "http://1.2.3.4:8000/suggest?k=abcd1234", "LOOP 익명 건의함", marker.SUGGEST_LINES)
+        self.assertFalse(marker.find_token(poster, "abcd1234"))
+
     def test_old_photo(self):
         p = os.path.join(self.tmp, "old.jpg")
         exif = Image.Exif()

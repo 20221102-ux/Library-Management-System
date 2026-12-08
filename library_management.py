@@ -156,6 +156,7 @@ def clear_and_display():
     display_records()
     display_history()
     display_requests()
+    display_suggestions()
 
 
 def add_record():
@@ -293,7 +294,7 @@ class ReturnDialog:
         if late > 0:
             info += f"   (연체 {late}일)"
         Label(w, text=info, font=lbl_font, justify=LEFT).pack(padx=16, pady=(14, 6), anchor=W)
-        self.img_lbl = Label(w, text="(사진 없음)", width=34, height=12, bg="#f0efec")
+        self.img_lbl = Label(w, text="(사진 없음)", width=34, height=12, bg=PANEL)
         self.img_lbl.pack(padx=16, pady=6)
         self.msg = StringVar(value="반납 사진을 고르면 빌린 물품이 맞는지 확인합니다.")
         self.msg_lbl = Label(w, textvariable=self.msg, font=lbl_font, wraplength=380, justify=LEFT)
@@ -490,8 +491,74 @@ def poll_inbox(manual=False):
         run_bg(work, done)
     else:
         inbox_status.set(f"반납 폴더: {box}   마지막 확인 {dt.datetime.now():%H:%M:%S}")
+    update_suggest_count()          # 휴대폰으로 새 건의가 들어왔는지 (탭 이름에 개수)
     if not manual:
         root.after(10000, poll_inbox)
+
+
+# ======================= 건의함 탭 =======================
+def display_suggestions():
+    sug_tree.delete(*sug_tree.get_children())
+    only = "" if sug_filter.get() == "전체" else sug_filter.get()
+    for s in core.suggestions(connector, only):
+        first = s["body"].splitlines()[0] if s["body"] else ""
+        sug_tree.insert("", END, iid=str(s["id"]), tags=("new",) if s["status"] == core.S_NEW else (),
+                        values=(s["id"], s["received"][5:16].replace("T", " "), s["category"],
+                                first[:40] + ("…" if len(first) > 40 else ""), s["status"]))
+    update_suggest_count()
+    show_suggestion()
+
+
+def update_suggest_count():
+    n = len(core.suggestions(connector, core.S_NEW))
+    tabs.tab(tab_sug, text=f"건의함 (새 {n})" if n else "건의함")
+
+
+def show_suggestion(event=None):
+    sel = sug_tree.focus()
+    sug_text.config(state=NORMAL)
+    sug_text.delete("1.0", END)
+    if sel and sug_tree.exists(sel):
+        s = next((x for x in core.suggestions(connector) if x["id"] == int(sel)), None)
+        if s:
+            sug_text.insert(END, f"[{s['category']}]  {s['received'].replace('T', ' ')}  ·  {s['status']}\n\n{s['body']}")
+            sug_memo.set(s["memo"] or "")
+    else:
+        sug_memo.set("")
+    sug_text.config(state=DISABLED)
+
+
+def mark_suggestion(status):
+    sel = sug_tree.focus()
+    if not sel:
+        mb.showerror("건의 선택", "처리할 건의를 고르세요")
+        return
+    core.set_suggestion(connector, int(sel), status, sug_memo.get())
+    display_suggestions()
+    if sug_tree.exists(sel):
+        sug_tree.focus(sel)
+        sug_tree.selection_set(sel)
+        show_suggestion()
+
+
+def remove_suggestion():
+    sel = sug_tree.focus()
+    if sel and mb.askyesno("건의 삭제", "이 건의를 삭제할까요?"):
+        core.delete_suggestion(connector, int(sel))
+        display_suggestions()
+
+
+def save_suggest_poster():
+    if not marker.available():
+        mb.showerror("QR 포스터", "OpenCV가 없어 QR을 만들 수 없습니다.\ncmd에서: py -m pip install opencv-python")
+        return
+    ensure_web_ready()
+    path = fd.asksaveasfilename(defaultextension=".png", initialfile="건의함_QR.png", filetypes=[("그림", "*.png")])
+    if not path:
+        return
+    url = f"http://{web_return.local_ip()}:{core.get_setting(connector, 'web_port')}/suggest?k={core.get_setting(connector, 'web_token')}"
+    marker.save_poster(path, url, "LOOP 익명 건의함", marker.SUGGEST_LINES)
+    open_file(path)
 
 
 # ======================= 통계 탭 =======================
@@ -751,9 +818,18 @@ def browse(key, kind):
 
 
 # Variables  (원본: 노랑·파랑 배경 → 차분한 색, 설치 안 된 글꼴 → 맑은 고딕)
-lf_bg = "#f5f3ee"            # Left Frame Background Color
-rtf_bg = "#f5f3ee"           # Right Top Frame Background Color
-btn_hlb_bg = "#2f5d8a"       # Background color for Head Labels and Buttons
+# LOOP 학생회 색 (로고에서 뽑은 진한 빨강을 중심으로)
+LOOP_RED = "#9A2126"         # 로고 색: 제목줄, 주요 버튼, 선택한 탭
+LOOP_DARK = "#741418"        # 버튼에 마우스를 올렸을 때
+LOOP_LIGHT = "#F7E4E5"       # 연한 강조 (표 제목에 마우스를 올렸을 때 등)
+BG = "#FBF8F6"               # 바탕
+PANEL = "#F3ECE8"            # 왼쪽 입력 영역, 표 제목줄
+LINE = "#E2D6D1"             # 테두리·구분선
+TEXT = "#2B2222"             # 글자
+MUTED = "#7A6E6E"            # 보조 글자
+lf_bg = PANEL                # Left Frame Background Color
+rtf_bg = BG                  # Right Top Frame Background Color
+btn_hlb_bg = LOOP_RED        # Background color for Head Labels and Buttons
 FONT = "Malgun Gothic" if sys.platform.startswith("win") else "Noto Sans CJK KR"
 lbl_font = (FONT, 10)
 entry_font = (FONT, 10)
@@ -764,17 +840,72 @@ root = Tk()
 root.title("학생회 복지물품 대여 관리")
 root.geometry("1180x760")
 root.minsize(1000, 600)
+root.configure(bg=BG)
+# 모든 위젯의 기본 색·모양 (원본은 위젯마다 색을 따로 적었다)
+for key, val in [("*Background", BG), ("*Foreground", TEXT), ("*Font", lbl_font),
+                 ("*Entry.Background", "white"), ("*Spinbox.Background", "white"),
+                 ("*Text.Background", "white"), ("*Listbox.Background", "white"),
+                 ("*Entry.Relief", "flat"), ("*Spinbox.Relief", "flat"), ("*Text.Relief", "flat"), ("*Listbox.Relief", "flat"),
+                 ("*Entry.HighlightThickness", 1), ("*Spinbox.HighlightThickness", 1),
+                 ("*Text.HighlightThickness", 1), ("*Listbox.HighlightThickness", 1),
+                 ("*HighlightBackground", LINE), ("*HighlightColor", LOOP_RED),
+                 ("*selectBackground", LOOP_RED), ("*selectForeground", "white"),
+                 ("*Button.Relief", "flat"), ("*Button.BorderWidth", 0), ("*Button.Background", "#ECE3DE"),
+                 ("*Button.ActiveBackground", "#E2D5CF"), ("*Button.Cursor", "hand2"),
+                 ("*Button.PadX", 10), ("*Button.PadY", 5),
+                 ("*Checkbutton.ActiveBackground", BG), ("*Checkbutton.SelectColor", "white")]:
+    root.option_add(key, val)
 
-top = Frame(root, bg=btn_hlb_bg)
+
+def load_logo(height, white=False):
+    """LOOP 로고 불러오기. white=True 면 빨간 제목줄 위에 올릴 흰색 로고로 바꾼다."""
+    path = os.path.join(BASE_DIR, "assets", "loop_logo.png")
+    if not (Image and os.path.exists(path)):
+        return None
+    with Image.open(path) as im:
+        img = im.convert("RGBA")
+    img = img.resize((round(img.width * height / img.height), height), Image.LANCZOS)
+    if white:   # 빨간 부분(초록 값이 낮은 곳)만 남기고 흰색으로 칠한다
+        r, g, b, a = img.split()
+        alpha = g.point(lambda v: max(0, min(255, int((235 - v) * 1.25))))
+        img = Image.merge("RGBA", (*[Image.new("L", img.size, 255)] * 3, alpha))
+    return ImageTk.PhotoImage(img)
+
+
+app_icon = load_logo(64)
+if app_icon:
+    root.iconphoto(True, app_icon)   # 창 아이콘
+
+top = Frame(root, bg=LOOP_RED)
 top.pack(side=TOP, fill=X)
-Label(top, text="LOOP 학생회 복지물품 대여 관리", font=(FONT, 14, "bold"), bg=btn_hlb_bg, fg="white").pack(side=LEFT, padx=12, pady=6)
+header_logo = load_logo(46, white=True)
+if header_logo:
+    Label(top, image=header_logo, bg=LOOP_RED).pack(side=LEFT, padx=(14, 6), pady=6)
+title_box = Frame(top, bg=LOOP_RED)
+title_box.pack(side=LEFT, pady=6)
+Label(title_box, text="LOOP 학생회 복지물품 대여 관리", font=(FONT, 15, "bold"), bg=LOOP_RED, fg="white").pack(anchor=W)
+Label(title_box, text="무한히 펼쳐질 가능성, 끊임없이 나아갈", font=(FONT, 9), bg=LOOP_RED, fg="#F2C9CC").pack(anchor=W)
 ai_label = StringVar(value="사진 AI: 불러오는 중…")
-Label(top, textvariable=ai_label, font=lbl_font, bg=btn_hlb_bg, fg="white").pack(side=RIGHT, padx=12)
+Label(top, textvariable=ai_label, font=lbl_font, bg=LOOP_RED, fg="white").pack(side=RIGHT, padx=14)
 
 style = ttk.Style()
-style.configure("Treeview", font=entry_font, rowheight=24)
-style.configure("Treeview.Heading", font=(FONT, 10, "bold"))
-style.configure("TNotebook.Tab", font=(FONT, 10), padding=(12, 4))
+try:
+    style.theme_use("clam")      # 색을 바꿀 수 있는 테마 (윈도우 기본 테마는 색이 안 바뀜)
+except TclError:
+    pass
+style.configure(".", background=BG, foreground=TEXT, font=entry_font, bordercolor=LINE, lightcolor=BG, darkcolor=BG)
+style.configure("TNotebook", background=BG, borderwidth=0, tabmargins=(8, 6, 8, 0))
+style.configure("TNotebook.Tab", font=(FONT, 10), padding=(16, 6), background=PANEL, foreground=MUTED, borderwidth=0)
+style.map("TNotebook.Tab", background=[("selected", LOOP_RED), ("active", LOOP_LIGHT)],
+          foreground=[("selected", "white"), ("active", LOOP_DARK)])
+style.configure("Treeview", font=entry_font, rowheight=28, background="white", fieldbackground="white",
+                foreground=TEXT, borderwidth=0)
+style.map("Treeview", background=[("selected", LOOP_RED)], foreground=[("selected", "white")])
+style.configure("Treeview.Heading", font=(FONT, 10, "bold"), background=PANEL, foreground=TEXT, relief="flat", padding=(4, 6))
+style.map("Treeview.Heading", background=[("active", LOOP_LIGHT)])
+style.configure("TCombobox", fieldbackground="white", background="white", arrowcolor=LOOP_RED, bordercolor=LINE, padding=3)
+style.map("TCombobox", fieldbackground=[("readonly", "white")], bordercolor=[("focus", LOOP_RED)])
+style.configure("TSeparator", background=LINE)
 
 tabs = ttk.Notebook(root)
 tabs.pack(fill=BOTH, expand=True)
@@ -808,7 +939,7 @@ def field(parent, text, var, widget=None):
 
 
 # Left Frame — 물품 추가
-Label(left_frame, text="물품 추가", bg=lf_bg, font=(FONT, 11, "bold")).pack(anchor=W, padx=18, pady=(12, 0))
+Label(left_frame, text="물품 추가", bg=lf_bg, fg=LOOP_DARK, font=(FONT, 11, "bold")).pack(anchor=W, padx=18, pady=(12, 0))
 item_type_cb = field(left_frame, "물품 종류 (예: 우산)", item_type,
                      ttk.Combobox(left_frame, textvariable=item_type, font=entry_font))
 field(left_frame, "개수", item_count)
@@ -822,8 +953,8 @@ item_type_cb.bind("<<ComboboxSelected>>", show_prompt)
 ttk.Separator(left_frame).pack(fill=X, padx=12, pady=10)
 
 # Left Frame — 대여
-Label(left_frame, text="대여하기", bg=lf_bg, font=(FONT, 11, "bold")).pack(anchor=W, padx=18)
-Label(left_frame, text="표에서 물품을 고르거나 위의 종류를 선택", bg=lf_bg, font=(FONT, 9), fg="gray30").pack(anchor=W, padx=18)
+Label(left_frame, text="대여하기", bg=lf_bg, fg=LOOP_DARK, font=(FONT, 11, "bold")).pack(anchor=W, padx=18)
+Label(left_frame, text="표에서 물품을 고르거나 위의 종류를 선택", bg=lf_bg, font=(FONT, 9), fg=MUTED).pack(anchor=W, padx=18)
 field(left_frame, "이름", renter_name)
 field(left_frame, "학번 (8자리)", renter_sid)
 field(left_frame, "대여 기간 (일)", rent_days, Spinbox(left_frame, from_=1, to=30, textvariable=rent_days, font=entry_font))
@@ -835,7 +966,7 @@ clear.pack(fill=X, padx=18, pady=4)
 for text, cmd in [("반납 처리", change_availability), ("점검 필요 / 해제", toggle_check),
                   ("물품 삭제", remove_record), ("새로고침", clear_and_display)]:
     Button(RT_frame, text=text, font=btn_font, bg=btn_hlb_bg, fg="white", width=14, command=cmd).pack(side=LEFT, padx=6, pady=10)
-Label(RB_frame, textvariable=summary, font=(FONT, 10, "bold"), anchor=W).pack(side=TOP, fill=X, padx=8, pady=(6, 2))
+Label(RB_frame, textvariable=summary, font=(FONT, 10, "bold"), fg=LOOP_DARK, anchor=W).pack(side=TOP, fill=X, padx=8, pady=(6, 2))
 
 # Right Bottom Frame
 cols = ("물품 번호", "종류", "상태", "대여자", "학번", "대여일", "반납예정일", "메모")
@@ -846,9 +977,9 @@ tree.config(yscrollcommand=YScrollbar.set)
 for c, w in zip(cols, (110, 100, 80, 90, 90, 95, 95, 160)):
     tree.heading(c, text=c, anchor=CENTER)
     tree.column(c, width=w, anchor=CENTER)
-tree.tag_configure("overdue", background="#fbd5d5")   # 연체: 빨강
-tree.tag_configure("soon", background="#fdf0c2")      # 반납일 오늘·내일: 노랑
-tree.tag_configure("check", foreground="gray50")      # 점검 필요
+tree.tag_configure("overdue", background="#F9D5D7", foreground=LOOP_DARK)   # 연체: 연한 빨강
+tree.tag_configure("soon", background="#FFF1C9")                           # 반납일 오늘·내일: 연한 노랑
+tree.tag_configure("check", foreground="#A89C9C")                          # 점검 필요: 흐린 글자
 tree.pack(fill=BOTH, expand=True, padx=(8, 0), pady=(0, 8))
 tree.bind("<<TreeviewSelect>>", view_record)
 tree.bind("<Double-1>", lambda e: change_availability())
@@ -867,14 +998,14 @@ ttk.Combobox(bar, textvariable=hist_filter, values=["전체", "대여 중", "연
              state="readonly", font=entry_font).pack(side=LEFT, padx=6)
 Button(bar, text="검색", font=btn_font, command=display_history).pack(side=LEFT, padx=4)
 Button(bar, text="엑셀로 내보내기 (CSV)", font=btn_font, command=export_history).pack(side=RIGHT, padx=4)
-Label(bar, text="더블클릭: 반납 사진 보기", font=(FONT, 9), fg="gray30").pack(side=RIGHT, padx=8)
+Label(bar, text="더블클릭: 반납 사진 보기", font=(FONT, 9), fg=MUTED).pack(side=RIGHT, padx=8)
 hcols = ("번호", "물품", "이름", "학번", "대여일", "반납예정일", "반납일", "연체일", "반납 방법", "확신도", "상태")
 hist_tree = ttk.Treeview(tab_hist, columns=hcols, show="headings")
 for c, w in zip(hcols, (50, 110, 80, 90, 95, 95, 95, 60, 150, 60, 100)):
     hist_tree.heading(c, text=c)
     hist_tree.column(c, width=w, anchor=CENTER)
-hist_tree.tag_configure("overdue", background="#fbd5d5")
-hist_tree.tag_configure("soon", background="#fdf0c2")
+hist_tree.tag_configure("overdue", background="#F9D5D7", foreground=LOOP_DARK)
+hist_tree.tag_configure("soon", background="#FFF1C9")
 hist_tree.pack(fill=BOTH, expand=True, padx=8, pady=(0, 8))
 hist_tree.bind("<Double-1>", history_photo)
 
@@ -900,7 +1031,7 @@ inbox_log = Listbox(lpane, font=entry_font, height=7)
 inbox_log.pack(fill=X)
 body.add(lpane, width=560)
 rpane = Frame(body)
-req_img = Label(rpane, text="(요청을 고르세요)", bg="#f0efec", width=44, height=14)
+req_img = Label(rpane, text="(요청을 고르세요)", bg=PANEL, width=44, height=14)
 req_img.pack(pady=4)
 req_info = StringVar()
 Label(rpane, textvariable=req_info, font=lbl_font, justify=LEFT, wraplength=420).pack(anchor=W, pady=4)
@@ -916,6 +1047,44 @@ rb.pack(anchor=W, pady=6)
 Button(rb, text="승인 (반납 처리)", font=btn_font, bg=btn_hlb_bg, fg="white", command=lambda: resolve(True)).pack(side=LEFT, padx=4)
 Button(rb, text="거절", font=btn_font, command=lambda: resolve(False)).pack(side=LEFT, padx=4)
 body.add(rpane)
+
+# ---------- 탭: 건의함 (학생 익명 건의) ----------
+tab_sug = Frame(tabs)
+tabs.add(tab_sug, text="건의함")
+sbar = Frame(tab_sug)
+sbar.pack(fill=X, padx=8, pady=8)
+sug_filter = StringVar(value="전체")
+Label(sbar, text="보기", font=lbl_font).pack(side=LEFT)
+sug_cb = ttk.Combobox(sbar, textvariable=sug_filter, values=["전체", core.S_NEW, core.S_SEEN, core.S_DONE],
+                      width=8, state="readonly", font=entry_font)
+sug_cb.pack(side=LEFT, padx=6)
+sug_cb.bind("<<ComboboxSelected>>", lambda e: display_suggestions())
+Button(sbar, text="새로고침", font=btn_font, command=display_suggestions).pack(side=LEFT, padx=4)
+Label(sbar, text="학생이 건의함 QR로 보낸 익명 건의 (이름·학번 없음)", font=(FONT, 9), fg=MUTED).pack(side=RIGHT, padx=8)
+sbody = PanedWindow(tab_sug, orient=HORIZONTAL)
+sbody.pack(fill=BOTH, expand=True, padx=8, pady=(0, 8))
+spane = Frame(sbody)
+sug_cols = ("번호", "받은 시각", "분류", "내용", "상태")
+sug_tree = ttk.Treeview(spane, columns=sug_cols, show="headings")
+for c, w in zip(sug_cols, (50, 100, 110, 300, 70)):
+    sug_tree.heading(c, text=c)
+    sug_tree.column(c, width=w, anchor=W if c == "내용" else CENTER)
+sug_tree.tag_configure("new", font=(FONT, 10, "bold"))
+sug_tree.pack(fill=BOTH, expand=True)
+sug_tree.bind("<<TreeviewSelect>>", show_suggestion)
+sbody.add(spane, width=640)
+sdet = Frame(sbody)
+sug_text = Text(sdet, font=(FONT, 11), wrap=WORD, height=12, state=DISABLED)
+sug_text.pack(fill=BOTH, expand=True, pady=(0, 6))
+sug_memo = StringVar()
+Label(sdet, text="처리 메모 (학생회 내부용)", font=lbl_font).pack(anchor=W)
+Entry(sdet, textvariable=sug_memo, font=entry_font).pack(fill=X, pady=(2, 6))
+sb2 = Frame(sdet)
+sb2.pack(anchor=W)
+Button(sb2, text="확인함", font=btn_font, command=lambda: mark_suggestion(core.S_SEEN)).pack(side=LEFT, padx=(0, 6))
+Button(sb2, text="반영함", font=btn_font, bg=btn_hlb_bg, fg="white", command=lambda: mark_suggestion(core.S_DONE)).pack(side=LEFT, padx=6)
+Button(sb2, text="삭제", font=btn_font, command=remove_suggestion).pack(side=LEFT, padx=6)
+sbody.add(sdet)
 
 # ---------- 탭 4: 통계 ----------
 tab_stats = Frame(tabs)
@@ -933,7 +1102,7 @@ abar.pack(fill=X, padx=10)
 for text, cmd in [("학습 폴더 열기", open_dataset), ("학습 및 평가", train_ai),
                   ("사진 한 장 시험", try_photo), ("학습 결과 지우기", reset_ai)]:
     Button(abar, text=text, font=btn_font, command=cmd).pack(side=LEFT, padx=4)
-Label(abar, textvariable=ai_progress, font=lbl_font, fg="gray30").pack(side=LEFT, padx=10)
+Label(abar, textvariable=ai_progress, font=lbl_font, fg=MUTED).pack(side=LEFT, padx=10)
 ai_text = Text(tab_ai, font=("Consolas" if sys.platform.startswith("win") else "monospace", 10), state=DISABLED)
 ai_text.pack(fill=BOTH, expand=True, padx=10, pady=8)
 set_ai_text("학습 방법\n"
@@ -960,14 +1129,14 @@ for row, (key, text, kind) in enumerate(SETTING_FIELDS):
     if kind in ("file", "dir"):
         Button(grid, text="찾기", font=btn_font, command=lambda k=key, t=kind: browse(k, t)).grid(row=row, column=2, padx=6)
 member_info = StringVar()
-Label(tab_set, textvariable=member_info, font=lbl_font, fg="gray25").pack(anchor=W, padx=16)
+Label(tab_set, textvariable=member_info, font=lbl_font, fg=MUTED).pack(anchor=W, padx=16)
 Button(tab_set, text="저장", font=btn_font, bg=btn_hlb_bg, fg="white", width=12, command=save_settings).pack(anchor=W, padx=16, pady=12)
-Label(tab_set, font=(FONT, 9), fg="gray30", justify=LEFT, text=(
+Label(tab_set, font=(FONT, 9), fg=MUTED, justify=LEFT, text=(
     "반납 폴더: 학생이 반납 사진을 올리는 공유 폴더(OneDrive·구글 드라이브 동기화 폴더 등).\n"
     "파일 이름에 학번 8자리가 있으면 그 학생의 대여 기록과 맞춰 자동으로 반납을 처리하고,\n"
     "판정이 애매하면 '반납 확인 대기'로 보냅니다. 10초마다 확인합니다.")).pack(anchor=W, padx=16)
 ttk.Separator(tab_set).pack(fill=X, padx=16, pady=12)
-Label(tab_set, text="휴대폰 반납 웹페이지", font=(FONT, 11, "bold")).pack(anchor=W, padx=16)
+Label(tab_set, text="휴대폰 반납 웹페이지", font=(FONT, 11, "bold"), fg=LOOP_DARK).pack(anchor=W, padx=16)
 web_info = StringVar(value="꺼짐")
 Label(tab_set, textvariable=web_info, font=lbl_font, justify=LEFT).pack(anchor=W, padx=16, pady=4)
 wbar = Frame(tab_set)
@@ -975,8 +1144,9 @@ wbar.pack(anchor=W, padx=16, pady=4)
 web_btn = Button(wbar, text="반납 웹페이지 켜기", font=btn_font, bg=btn_hlb_bg, fg="white", command=toggle_web)
 web_btn.pack(side=LEFT, padx=(0, 6))
 Button(wbar, text="반납함 QR 포스터 저장", font=btn_font, command=save_poster).pack(side=LEFT, padx=6)
+Button(wbar, text="건의함 QR 포스터 저장", font=btn_font, command=save_suggest_poster).pack(side=LEFT, padx=6)
 Button(wbar, text="QR 다시 만들기", font=btn_font, command=new_web_token).pack(side=LEFT, padx=6)
-Label(tab_set, font=(FONT, 9), fg="gray30", justify=LEFT, text=(
+Label(tab_set, font=(FONT, 9), fg=MUTED, justify=LEFT, text=(
     "QR 포스터를 출력해 반납함에 붙이세요. 학생이 QR을 찍으면 반납 페이지가 열리고,\n"
     "물건과 QR이 함께 보이게 찍은 사진만 자동 반납됩니다(반납함 앞에서 찍었다는 확인).\n"
     "처음 켤 때 윈도우 방화벽 창이 뜨면 '허용'을 누르세요.")).pack(anchor=W, padx=16)
@@ -991,6 +1161,22 @@ def on_tab(event=None):
 
 
 tabs.bind("<<NotebookTabChanged>>", on_tab)
+
+def polish(widget):
+    """버튼 모양 통일: 빨간 주요 버튼은 마우스를 올리면 더 진하게, 나머지는 연한 베이지"""
+    for w in widget.winfo_children():
+        if isinstance(w, Button):
+            primary = str(w.cget("bg")).upper() == LOOP_RED.upper()
+            base, hover = (LOOP_RED, LOOP_DARK) if primary else ("#ECE3DE", "#E2D5CF")
+            w.configure(bg=base, activebackground=hover, relief="flat", bd=0, cursor="hand2",
+                        fg="white" if primary else TEXT, activeforeground="white" if primary else TEXT)
+            w.bind("<Enter>", lambda e, b=w, c=hover: b.configure(bg=c) if str(b.cget("state")) != "disabled" else None)
+            w.bind("<Leave>", lambda e, b=w, c=base: b.configure(bg=c))
+        polish(w)
+
+
+polish(root)
+root.bind_class("Toplevel", "<Map>", lambda e: polish(e.widget) if isinstance(e.widget, Toplevel) else None, add="+")
 
 load_settings()
 clear_and_display()

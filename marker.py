@@ -38,8 +38,15 @@ def make_qr(text, size=600):
     return cv2.resize(qr, (size, size), interpolation=cv2.INTER_NEAREST)
 
 
-def save_poster(path, url, title="LOOP 복지물품 반납함"):
-    """반납함에 붙일 인쇄용 QR 그림을 저장 (글자는 Pillow 로 한글 출력)"""
+RETURN_LINES = ["① QR을 찍어 반납 페이지 열기", "② 물건과 이 QR이 함께 보이게 사진 찍기",
+                "③ 학번 입력 후 [반납하기]", "QR이 사진에 없으면 관리자 확인 후 반납됩니다"]
+SUGGEST_LINES = ["필요한 물품이 있나요? QR을 찍어 알려 주세요", "이름·학번 없이 익명으로 보낼 수 있어요",
+                 "필요한 물품 · 고장·분실 · 기타 건의", "학생회 임원만 확인합니다"]
+
+
+def save_poster(path, url, title="LOOP 복지물품 반납함", lines=None):
+    """인쇄용 QR 그림을 저장 (글자는 Pillow 로 한글 출력). lines: 위 1줄, 아래 2줄, 맨 아래 작은 글씨 1줄"""
+    top, b1, b2, note = lines or RETURN_LINES
     from PIL import Image, ImageDraw, ImageFont
     qr = Image.fromarray(make_qr(url, 600)).convert("RGB")
     W, H = 760, 1000
@@ -61,10 +68,10 @@ def save_poster(path, url, title="LOOP 복지물품 반납함"):
         d.text(((W - w) / 2, y), text, fill="black", font=f)
 
     center(40, title, 44)
-    center(105, "① QR을 찍어 반납 페이지 열기", 28)
-    center(790, "② 물건과 이 QR이 함께 보이게 사진 찍기", 28)
-    center(840, "③ 학번 입력 후 [반납하기]", 28)
-    center(910, "QR이 사진에 없으면 관리자 확인 후 반납됩니다", 22)
+    center(105, top, 28)
+    center(790, b1, 28)
+    center(840, b2, 28)
+    center(910, note, 22)
     img.save(path)
     return path
 
@@ -88,7 +95,7 @@ def find_token(image_path, token):
                 data, _, _ = det.detectAndDecode(candidate)
             except cv2.error:
                 data = ""
-            if data and f"k={token}" in data:
+            if data and f"k={token}" in data and "/suggest" not in data:   # 건의함 QR은 반납 증거가 아님
                 return True
     return False
 
